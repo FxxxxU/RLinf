@@ -14,6 +14,7 @@
 
 import asyncio
 import copy
+import logging
 import sys
 import traceback
 from typing import TYPE_CHECKING, Any, Literal, Optional
@@ -24,7 +25,6 @@ from rlinf.config import EMBODIED_SESSION_TASK_TYPES, torch_dtype_from_precision
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
-from rlinf.utils.logging import get_logger
 from rlinf.workers.dynamic_scheduler.manager import RolloutScalingScheduler
 from rlinf.workers.dynamic_scheduler.utils import (
     get_scheduler_channel,
@@ -1155,7 +1155,7 @@ class SGLangWorker(Worker):
                 f"{placement.placement_mode.name}."
             )
         if OmegaConf.select(cfg, "rollout.pause_mode", default="retract") == "in_place":
-            get_logger().warning(
+            logging.warning(
                 "rollout.pause_mode=in_place keeps the prefix cache across "
                 "weight syncs, so later requests reuse prefix KV computed "
                 "with older weights; this staleness is not reflected in "

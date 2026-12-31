@@ -40,7 +40,6 @@ from rlinf.hybrid_engines.weight_syncer import (
 from rlinf.hybrid_engines.weight_syncer.bucket_syncer import (
     iter_named_tensor_buckets,
 )
-from rlinf.hybrid_engines.weight_syncer.receiver import receive_hf_weights
 from rlinf.hybrid_engines.weight_syncer.patch_syncer import (
     CPUSnapshotPatchBuilder,
     EmptyWeightPatch,
@@ -51,6 +50,7 @@ from rlinf.hybrid_engines.weight_syncer.patch_syncer import (
     as_coo_2d_view,
     downscale_nonnegative_indices,
 )
+from rlinf.hybrid_engines.weight_syncer.receiver import receive_hf_weights
 from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
 from rlinf.runners.async_ppo_embodied_runner import AsyncPPOEmbodiedRunner
 from rlinf.runners.async_weight_sync_mixin import AsyncWeightSyncMixin

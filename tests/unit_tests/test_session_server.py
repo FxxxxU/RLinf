@@ -15018,9 +15018,7 @@ class TestTieredPayloadOffload:
                 pp_actor._rank = actor_rank
                 pp_actor.log_info = lambda msg: None
                 pp_actor._setup_rollout_weight_dst_ranks()
-                expected_dst = (
-                    (0, actor_rank) if expected_colloc else [(0, actor_rank)]
-                )
+                expected_dst = (0, actor_rank) if expected_colloc else [(0, actor_rank)]
                 assert pp_actor._weight_dst_rank_in_rollout == expected_dst
             pp_worker = VLLMServerWorker.__new__(VLLMServerWorker)
             pp_worker._cfg = pp_cfg
