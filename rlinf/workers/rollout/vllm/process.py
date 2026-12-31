@@ -255,14 +255,14 @@ class VLLMServerProcess:
             if proc is not None:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     # The child may still be starting, before os.setpgrp().
                     if proc.is_alive():
                         proc.terminate()
                 proc.join(timeout=10)
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     if proc.is_alive():
                         proc.kill()
                 proc.join(timeout=5)

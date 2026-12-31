@@ -18,14 +18,14 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     import torch
     from vllm.config import VllmConfig
     from vllm.config.weight_transfer import WeightTransferConfig
 
-    from rlinf.scheduler import Worker, WorkerAddress
+    from rlinf.scheduler import WorkerAddress
 
 try:
     from vllm.distributed.weight_transfer.base import (
@@ -46,12 +46,22 @@ except ImportError:
     _WeightTransferUpdateInfoBase = object  # type: ignore[assignment,misc]
 
 
+class _ChildSyncWorker(Protocol):
+    """Minimal contract of the non-Ray child ``Worker`` owned by the sync engine."""
+
+    def recv(
+        self, *, src_group_name: str, src_rank: int, async_op: bool = False
+    ) -> Any: ...
+
+    def close(self) -> None: ...
+
+
 def _create_child_sync_worker(
     *,
     parent_address: WorkerAddress,
     world_size: int,
     rank: int,
-) -> Worker:
+) -> _ChildSyncWorker:
     """Create a non-Ray child ``Worker`` with a public ``close()`` teardown hook."""
     from rlinf.scheduler import Worker as BaseWorker
 
@@ -81,7 +91,6 @@ class RLinfWeightSyncInitInfo(_WeightTransferInitInfoBase):  # type: ignore[vali
         worker_to_actor_rank: Source actor rank indexed by each vLLM worker's
             local rank (``dp_index * (tp * pp) + rank_within_dp``) within this
             server instance.
-        use_presharded_weights: Reserved for future presharded actor senders.
         validate_weight_first_sync: Whether to verify position-sensitive weight
             norms after the first synchronization completes.
     """
@@ -91,7 +100,6 @@ class RLinfWeightSyncInitInfo(_WeightTransferInitInfoBase):  # type: ignore[vali
     actor_group_name: str
     is_collocated: bool = False
     worker_to_actor_rank: list[int] = field(default_factory=list)
-    use_presharded_weights: bool = False
     validate_weight_first_sync: bool = False
 
     def __post_init__(self) -> None:
@@ -149,7 +157,7 @@ class RLinfWeightSyncEngine(_WeightTransferEngineBase):  # type: ignore[valid-ty
             self.model_config = vllm_config.model_config
             self.device = device
             self.model = model
-        self._sync_worker: Any = None
+        self._sync_worker: _ChildSyncWorker | None = None
         self._actor_group_name: str = ""
         self._actor_rank: int = -1
         self._is_collocated: bool = False
@@ -157,12 +165,6 @@ class RLinfWeightSyncEngine(_WeightTransferEngineBase):  # type: ignore[valid-ty
 
     def init_transfer_engine(self, init_info: RLinfWeightSyncInitInfo) -> None:
         """Register this vLLM TP/PP worker as a child RLinf ``Worker``."""
-        if init_info.use_presharded_weights:
-            raise NotImplementedError(
-                "Presharded weight transfer is not yet implemented for "
-                "RLinfWeightSyncEngine."
-            )
-
         # Phase 1: release any previous registration before re-initializing.
         self.shutdown()
 
@@ -197,7 +199,7 @@ class RLinfWeightSyncEngine(_WeightTransferEngineBase):  # type: ignore[valid-ty
             else None
         )
 
-    def _require_sync_worker(self) -> Any:
+    def _require_sync_worker(self) -> _ChildSyncWorker:
         if self._sync_worker is None:
             raise RuntimeError(
                 "RLinfWeightSyncEngine is not initialized; "
@@ -252,7 +254,6 @@ class RLinfWeightSyncEngine(_WeightTransferEngineBase):  # type: ignore[valid-ty
         )
         if (
             update_info.expected_version is not None
-            and received_version is not None
             and received_version != update_info.expected_version
         ):
             raise ValueError(

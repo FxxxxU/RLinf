@@ -30,15 +30,12 @@ from rlinf.config import (
 )
 from rlinf.data.schema.reasoning_requests import SeqGroupInfo
 from rlinf.scheduler.worker.worker import Worker
-from rlinf.utils.logging import get_logger
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
     RolloutSyncMode,
 )
-from rlinf.utils.precision import torch_dtype_from_precision
 
 if typing.TYPE_CHECKING:
-    import torch
     from vllm.outputs import RequestOutput
 
     from rlinf.workers.rollout.session_server.agentic_adapter import (
@@ -349,91 +346,6 @@ LLM_ROLLOUT_TASK_TYPES = (*AGENTIC_SESSION_TASK_TYPES, "reasoning_eval")
 EMBODIED_ROLLOUT_TASK_TYPES = EMBODIED_SESSION_TASK_TYPES
 
 
-class RolloutWeightSyncer(typing.Protocol):
-    """Uniform actor-to-rollout weight synchronization contract."""
-
-    def sync(
-        self,
-        state_dict: dict[str, "torch.Tensor"],
-        *,
-        version: int | None = None,
-    ) -> None:
-        """Synchronize one sharded actor state dict to the rollout group."""
-        ...
-
-    def close(self) -> None:
-        """Release any persistent transport resources."""
-        ...
-
-
-class ChannelWeightSyncer:
-    """Synchronize sharded FSDP weights over RLinf scheduler channels."""
-
-    def __init__(
-        self,
-        send_hf_weights: typing.Callable[..., None],
-        group_name: str,
-        targets: list[tuple[int, int]],
-        *,
-        use_cuda_ipc: bool,
-        sync_precision: int | str | None = None,
-        rename_vlm_keys: bool = True,
-    ) -> None:
-        self._send_hf_weights = send_hf_weights
-        self._group_name = group_name
-        self.targets = targets
-        self._use_cuda_ipc = use_cuda_ipc
-        self._dtype = (
-            torch_dtype_from_precision(sync_precision)
-            if sync_precision is not None
-            else None
-        )
-        self._rename_vlm_keys = rename_vlm_keys
-
-    @classmethod
-    def from_placement(
-        cls,
-        rollout: DictConfig,
-        placement: ModelParallelComponentPlacement,
-        *,
-        rank: int,
-        sync_precision: int | str | None,
-        send_hf_weights: typing.Callable[..., None],
-    ) -> "ChannelWeightSyncer":
-        """Resolve RankMapper destination ranks and bind channel weight sync."""
-        rank_map = RankMapper.get_actor_rank_to_rollout_rank_map(placement)
-        raw_dst = instance_ids_to_entry_process_ranks(rank_map[rank], placement)
-        targets = raw_dst if placement.is_disaggregated else [raw_dst]
-        get_logger().info(f"Actor rank {rank} will send weights to {raw_dst}")
-        return cls(
-            send_hf_weights,
-            rollout.group_name,
-            targets,
-            use_cuda_ipc=not placement.is_disaggregated,
-            sync_precision=sync_precision,
-            rename_vlm_keys=rollout.get("rollout_backend") == "sglang",
-        )
-
-    def sync(
-        self,
-        state_dict: dict[str, "torch.Tensor"],
-        *,
-        version: int | None = None,
-    ) -> None:
-        self._send_hf_weights(
-            state_dict,
-            self._group_name,
-            self.targets,
-            use_cuda_ipc=self._use_cuda_ipc,
-            dtype=self._dtype,
-            version=version,
-            rename_vlm_keys=self._rename_vlm_keys,
-        )
-
-    def close(self) -> None:
-        """Native scheduler channels close with the owning worker."""
-
-
 def wait_weight_sync_handles(*handles: typing.Any) -> None:
     """Wait on concurrent weight-sync RPC handles and raise immediately on the first failure."""
     if not handles:
@@ -457,37 +369,6 @@ def wait_weight_sync_handles(*handles: typing.Any) -> None:
         err = results.get()
         if err is not None:
             raise err
-
-
-def create_rollout_weight_syncer(
-    rollout: DictConfig,
-    placement: ModelParallelComponentPlacement,
-    *,
-    rank: int,
-    sync_precision: int | str | None,
-    send_hf_weights: typing.Callable[..., None],
-) -> RolloutWeightSyncer:
-    """Create the actor-to-rollout weight syncer for the configured backend."""
-    rollout_backend = rollout.get("rollout_backend", None)
-    if rollout_backend not in SUPPORTED_LLM_ROLLOUT_BACKENDS:
-        raise ValueError(
-            f"Unsupported rollout_backend {rollout_backend!r} for FSDP weight sync; "
-            f"expected one of {SUPPORTED_LLM_ROLLOUT_BACKENDS}."
-        )
-    if rollout_backend == "vllm":
-        backend_type = (rollout.get("vllm") or {}).get("backend_type") or "engine"
-        if backend_type not in ("engine", "server"):
-            raise ValueError(
-                f"Unsupported rollout.vllm.backend_type {backend_type!r}; "
-                "expected 'engine' or 'server'."
-            )
-    return ChannelWeightSyncer.from_placement(
-        rollout,
-        placement,
-        rank=rank,
-        sync_precision=sync_precision,
-        send_hf_weights=send_hf_weights,
-    )
 
 
 def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:

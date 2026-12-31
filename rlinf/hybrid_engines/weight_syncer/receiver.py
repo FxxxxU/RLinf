@@ -141,7 +141,7 @@ def unpack_collocated_bucket(
     return unpacked
 
 
-def posi_norm(tensor: torch.Tensor) -> torch.Tensor:
+def _posi_norm(tensor: torch.Tensor) -> torch.Tensor:
     """Compute a position-sensitive norm to detect misaligned weight loads."""
     posi_tensor = (
         torch.arange(tensor.numel(), dtype=tensor.dtype, device=tensor.device).view_as(
@@ -156,7 +156,7 @@ def posi_norm(tensor: torch.Tensor) -> torch.Tensor:
 def validate_weight_init(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     """Snapshot per-parameter position-sensitive norms before the first sync."""
     weight_norm_dict = {
-        key: posi_norm(value) for key, value in model.state_dict().items()
+        key: _posi_norm(value) for key, value in model.state_dict().items()
     }
     # Synchronize before returning so async norm kernels finish before buffers free.
     Worker.torch_platform.synchronize()
@@ -169,7 +169,7 @@ def validate_weight_diff(
     """Return parameter names whose post-sync position norm diverges from baseline."""
     diff_keys: list[str] = []
     for name, value in model.state_dict().items():
-        synced_norm = posi_norm(value)
+        synced_norm = _posi_norm(value)
         if not torch.allclose(
             synced_norm,
             weight_norm_dict[name],

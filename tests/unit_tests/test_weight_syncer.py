@@ -31,10 +31,7 @@ from rlinf.config import validate_weight_sync_overlap_cfg
 from rlinf.data.schema.embodied_types import EnvOutput, EnvTransition
 from rlinf.envs.layout import EnvAssignment
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
-from rlinf.hybrid_engines.sglang.common.weight_target import (
-    SGLangWeightTarget,
-    receive_hf_weights,
-)
+from rlinf.hybrid_engines.sglang.common.weight_target import SGLangWeightTarget
 from rlinf.hybrid_engines.weight_syncer import (
     BucketWeightSyncer,
     PatchWeightSyncer,
@@ -43,6 +40,7 @@ from rlinf.hybrid_engines.weight_syncer import (
 from rlinf.hybrid_engines.weight_syncer.bucket_syncer import (
     iter_named_tensor_buckets,
 )
+from rlinf.hybrid_engines.weight_syncer.receiver import receive_hf_weights
 from rlinf.hybrid_engines.weight_syncer.patch_syncer import (
     CPUSnapshotPatchBuilder,
     EmptyWeightPatch,
@@ -2740,10 +2738,7 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
     from test_placement import create_fake_cluster
 
     from rlinf.utils.placement import ModelParallelComponentPlacement
-    from rlinf.workers.rollout.utils import (
-        ChannelWeightSyncer,
-        create_rollout_weight_syncer,
-    )
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
 
     cfg = OmegaConf.create(
         {
@@ -2753,7 +2748,6 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
             },
             "actor": {"model": {}, "sync_precision": "bf16"},
             "rollout": {
-                "group_name": "RolloutGroup",
                 "rollout_backend": "sglang",
                 "sglang": {"backend_type": "server"},
                 "tensor_parallel_size": rollout_tp,
@@ -2765,15 +2759,16 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
     )
     assert not placement.is_disaggregated
 
-    syncer = create_rollout_weight_syncer(
-        cfg.rollout,
-        placement,
-        rank=actor_rank,
-        sync_precision="bf16",
-        send_hf_weights=lambda *a, **kw: None,
-    )
-    assert isinstance(syncer, ChannelWeightSyncer)
-    assert syncer.targets == [expected_dst]
+    class LocalActor(FSDPActor):
+        def __init__(self):
+            self._component_placement = placement
+            self._rank = actor_rank
+            self._logger = logging.getLogger(__name__)
+            self._stacklevel = 1
+
+    actor = LocalActor()
+    actor._setup_rollout_weight_dst_ranks()
+    assert actor._weight_dst_rank_in_rollout == expected_dst
 
     sent = []
 
@@ -2788,7 +2783,7 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
     Transport().send_hf_weights(
         _TinyWeightSyncModel().state_dict(),
         "RolloutGroup",
-        syncer.targets,
+        [actor._weight_dst_rank_in_rollout],
         cpu_offload=True,
     )
     assert sent and all(dst == list(expected_dst) for dst in sent)
@@ -2803,7 +2798,6 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
     from types import SimpleNamespace
 
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
-    from rlinf.workers.rollout.utils import ChannelWeightSyncer
 
     sent = []
     events = []
@@ -2816,9 +2810,11 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
         """Exercise actor synchronization with a pipe to the IPC receiver."""
 
         def __init__(self):
+            self.cfg = OmegaConf.create({"rollout": {"rollout_backend": "sglang"}})
             self._cfg = OmegaConf.create({"model": {}, "sync_precision": "bf16"})
             self._component_placement = None
             self._rank = 0
+            self._rollout_group_name = "RolloutGroup"
             self._logger = logging.getLogger(__name__)
             self._stacklevel = 1
             self.is_pipeline = False
@@ -2827,13 +2823,7 @@ def test_fsdp_llm_actor_cuda_ipc_weight_sync():
             self.device = Worker.torch_platform.current_device()
             self.model = _TinyWeightSyncModel().to(self.device)
             self.bucket_capacity = 32
-            self._weight_syncer = ChannelWeightSyncer(
-                self.send_hf_weights,
-                "RolloutGroup",
-                [(0, 0)],
-                use_cuda_ipc=True,
-                sync_precision="bf16",
-            )
+            self._weight_dst_rank_in_rollout = (0, 0)
 
         def get_model_state_dict(self, cpu_offload, full_state_dict):
             assert not cpu_offload and not full_state_dict
@@ -3353,7 +3343,7 @@ def test_sglang_weight_target_propagates_serving_weight_update_failure(tmp_path)
 
 
 def test_receive_hf_weights_drains_remaining_buckets_on_error():
-    from rlinf.hybrid_engines.sglang.common.weight_target import receive_hf_weights
+    from rlinf.hybrid_engines.weight_syncer.receiver import receive_hf_weights
 
     buckets = [
         {"bucket_length": 3, "weight_version": 5, "w0": torch.ones(2)},
@@ -6207,10 +6197,6 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
 
     import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
     from rlinf.utils.placement import ModelParallelComponentPlacement
-    from rlinf.workers.rollout.utils import (
-        ChannelWeightSyncer,
-        create_rollout_weight_syncer,
-    )
 
     monkeypatch.setattr(fsdp_actor_mod, "clear_memory", lambda sync=False: None)
     FSDPActor = fsdp_actor_mod.FSDPActor
@@ -6224,12 +6210,19 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
                 "targets": targets,
                 "use_cuda_ipc": kwargs["use_cuda_ipc"],
                 "dtype": kwargs["dtype"],
+                "version": kwargs["version"],
+                "rename_vlm_keys": kwargs["rename_vlm_keys"],
             }
         )
 
     worker = FSDPActor.__new__(FSDPActor)
+    worker._cfg = OmegaConf.create({})
+    worker._rank = 0
+    worker._rollout_group_name = "RolloutGroup"
     worker.enable_offload = False
+    worker.log_info = lambda msg: None
     worker.get_model_state_dict = lambda **kwargs: {"w": torch.zeros(2)}
+    worker.send_hf_weights = record_send
 
     disagg_cfg = OmegaConf.create(
         {
@@ -6249,14 +6242,10 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
     disagg_placement = ModelParallelComponentPlacement(
         disagg_cfg, create_fake_cluster(1, accelerators_per_node=4)
     )
+    worker.cfg = disagg_cfg
+    worker._component_placement = disagg_placement
     worker.is_disaggregated = disagg_placement.is_disaggregated
-    worker._weight_syncer = create_rollout_weight_syncer(
-        disagg_cfg.rollout,
-        disagg_placement,
-        rank=0,
-        sync_precision=None,
-        send_hf_weights=record_send,
-    )
+    worker._setup_rollout_weight_dst_ranks()
 
     inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker)
     assert captured == {
@@ -6264,6 +6253,8 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
         "targets": [(0, 0), (1, 0)],
         "use_cuda_ipc": False,
         "dtype": None,
+        "version": None,
+        "rename_vlm_keys": True,
     }
 
     captured.clear()
@@ -6276,8 +6267,8 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
             "actor": {"model": {}},
             "rollout": {
                 "group_name": "RolloutGroup",
-                "rollout_backend": "sglang",
-                "sglang": {"backend_type": "server"},
+                "rollout_backend": "vllm",
+                "vllm": {"backend_type": "server"},
                 "tensor_parallel_size": 1,
             },
         }
@@ -6285,70 +6276,19 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
     colloc_placement = ModelParallelComponentPlacement(
         colloc_cfg, create_fake_cluster(1, accelerators_per_node=4)
     )
+    worker.cfg = colloc_cfg
+    worker._component_placement = colloc_placement
     worker.is_disaggregated = colloc_placement.is_disaggregated
-    worker._weight_syncer = create_rollout_weight_syncer(
-        colloc_cfg.rollout,
-        colloc_placement,
-        rank=0,
-        sync_precision=None,
-        send_hf_weights=record_send,
-    )
-    inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker)
+    worker._setup_rollout_weight_dst_ranks()
+    inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker, version=7)
     assert captured == {
         "group_name": "RolloutGroup",
         "targets": [(0, 0)],
         "use_cuda_ipc": True,
         "dtype": None,
+        "version": 7,
+        "rename_vlm_keys": False,
     }
-
-    for backend_type in ("engine", "server"):
-        vllm_rollout = OmegaConf.create(
-            {
-                "group_name": "RolloutGroup",
-                "rollout_backend": "vllm",
-                "vllm": {"backend_type": backend_type},
-                "tensor_parallel_size": 1,
-            }
-        )
-        vllm_syncer = create_rollout_weight_syncer(
-            vllm_rollout,
-            colloc_placement,
-            rank=0,
-            sync_precision=None,
-            send_hf_weights=record_send,
-        )
-        assert isinstance(vllm_syncer, ChannelWeightSyncer)
-        sent_kwargs: dict = {}
-        vllm_syncer._send_hf_weights = lambda *a, **kw: sent_kwargs.update(kw)
-        vllm_syncer.sync({"w": torch.zeros(2)}, version=7)
-        assert sent_kwargs["version"] == 7
-        assert sent_kwargs["rename_vlm_keys"] is False
-
-    with pytest.raises(ValueError, match="Unsupported rollout_backend"):
-        create_rollout_weight_syncer(
-            OmegaConf.create(
-                {"group_name": "RolloutGroup", "rollout_backend": "bogus"}
-            ),
-            colloc_placement,
-            rank=0,
-            sync_precision=None,
-            send_hf_weights=record_send,
-        )
-
-    with pytest.raises(ValueError, match="Unsupported rollout.vllm.backend_type"):
-        create_rollout_weight_syncer(
-            OmegaConf.create(
-                {
-                    "group_name": "RolloutGroup",
-                    "rollout_backend": "vllm",
-                    "vllm": {"backend_type": "bogus"},
-                }
-            ),
-            colloc_placement,
-            rank=0,
-            sync_precision=None,
-            send_hf_weights=record_send,
-        )
 
 
 def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles(
@@ -8103,7 +8043,6 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
     import inspect
 
     import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
-    from rlinf.workers.rollout.utils import ChannelWeightSyncer
 
     clear_calls: list[bool] = []
     offload_calls: list[int] = []
@@ -8114,17 +8053,16 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
 
     def _make_worker(*, is_disaggregated: bool, enable_offload: bool):
         worker = FSDPActor.__new__(FSDPActor)
+        worker.cfg = OmegaConf.create({"rollout": {"rollout_backend": "sglang"}})
+        worker._cfg = OmegaConf.create({})
+        worker._rollout_group_name = "RolloutGroup"
+        worker._weight_dst_rank_in_rollout = [(0, 0)] if is_disaggregated else (0, 0)
         worker.enable_offload = enable_offload
         worker.is_disaggregated = is_disaggregated
         worker.is_optimizer_offloaded = True
         worker.is_weight_offloaded = False
         worker.get_model_state_dict = lambda **kwargs: {"w": torch.zeros(2)}
-        worker._weight_syncer = ChannelWeightSyncer(
-            send_hf_weights=lambda *args, **kwargs: None,
-            group_name="RolloutGroup",
-            targets=[(0, 0)],
-            use_cuda_ipc=not is_disaggregated,
-        )
+        worker.send_hf_weights = lambda *args, **kwargs: None
         worker.offload_param_and_grad = lambda: offload_calls.append(1)
         return worker
 
@@ -8407,18 +8345,6 @@ def test_vllm_weight_sync_plugin_registration_and_engine_lifecycle(monkeypatch):
             model,
         )
 
-    # Rejects presharded weights until Megatron presharded loading is implemented.
-    with pytest.raises(NotImplementedError, match="Presharded"):
-        engine.init_transfer_engine(
-            RLinfWeightSyncInitInfo(
-                parent_group_name="RolloutGroup",
-                parent_ranks=[0],
-                actor_group_name="ActorGroup",
-                worker_to_actor_rank=[0, 1, 2, 3],
-                use_presharded_weights=True,
-            )
-        )
-
     # Exercise init -> start -> receive -> finish -> shutdown with a fake child worker.
     closed_workers: list[int] = []
     expected_tensor = torch.arange(4, dtype=torch.float32).reshape(2, 2)
@@ -8467,18 +8393,29 @@ def test_vllm_weight_sync_plugin_registration_and_engine_lifecycle(monkeypatch):
     torch.testing.assert_close(model.weight, expected_tensor)
     assert model.loaded_batches == [["weight"]]
 
-    # Version mismatch must fail fast.
-    queued_buckets.append(
-        {
-            "bucket_length": torch.tensor([1]),
-            "weight_version": 99,
-            "weight": expected_tensor,
-        }
-    )
-    engine.start_weight_update()
-    with pytest.raises(ValueError, match="Expected weight version 6.*got 99"):
-        engine.receive_weights(RLinfWeightSyncUpdateInfo(expected_version=6))
-    engine.finish_weight_update()
+    # Version mismatch and omitted version must both fail fast when expected_version is set.
+    for bad_bucket, expected_pattern in (
+        (
+            {
+                "bucket_length": torch.tensor([1]),
+                "weight_version": 99,
+                "weight": expected_tensor,
+            },
+            "Expected weight version 6.*got 99",
+        ),
+        (
+            {
+                "bucket_length": torch.tensor([1]),
+                "weight": expected_tensor,
+            },
+            "Expected weight version 6.*got None",
+        ),
+    ):
+        queued_buckets.append(bad_bucket)
+        engine.start_weight_update()
+        with pytest.raises(ValueError, match=expected_pattern):
+            engine.receive_weights(RLinfWeightSyncUpdateInfo(expected_version=6))
+        engine.finish_weight_update()
 
     engine.shutdown()
     engine.shutdown()

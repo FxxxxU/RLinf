@@ -14973,7 +14973,8 @@ class TestTieredPayloadOffload:
             unblock_actor.set()
 
         # TP=2, PP=2 placement maps 4 actor ranks <-> (0, 0)..(0, 3) in both modes.
-        from rlinf.workers.rollout.utils import ChannelWeightSyncer, RankMapper
+        from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+        from rlinf.workers.rollout.utils import RankMapper
 
         for comp_placement, expected_colloc in (
             ({"actor": "0-3", "rollout,reward": "4-7"}, False),
@@ -15012,14 +15013,15 @@ class TestTieredPayloadOffload:
                 (0, 3): 3,
             }
             for actor_rank in range(4):
-                syncer = ChannelWeightSyncer.from_placement(
-                    pp_cfg.rollout,
-                    pp_placement,
-                    rank=actor_rank,
-                    sync_precision=None,
-                    send_hf_weights=lambda *a, **kw: None,
+                pp_actor = FSDPActor.__new__(FSDPActor)
+                pp_actor._component_placement = pp_placement
+                pp_actor._rank = actor_rank
+                pp_actor.log_info = lambda msg: None
+                pp_actor._setup_rollout_weight_dst_ranks()
+                expected_dst = (
+                    (0, actor_rank) if expected_colloc else [(0, actor_rank)]
                 )
-                assert syncer.targets == [(0, actor_rank)]
+                assert pp_actor._weight_dst_rank_in_rollout == expected_dst
             pp_worker = VLLMServerWorker.__new__(VLLMServerWorker)
             pp_worker._cfg = pp_cfg
             pp_worker._placement = pp_placement

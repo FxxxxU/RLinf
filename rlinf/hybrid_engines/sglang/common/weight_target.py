@@ -22,9 +22,7 @@ from pathlib import Path
 
 import torch
 
-from rlinf.hybrid_engines.weight_syncer.receiver import receive_hf_weights
-
-__all__ = ["SGLangWeightTarget", "receive_hf_weights"]
+__all__ = ["SGLangWeightTarget"]
 
 
 class SGLangWeightTarget(torch.nn.Module):
