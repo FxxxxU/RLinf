@@ -227,10 +227,7 @@ class FSDPActor(FSDPModelManager, Worker):
             self.cfg.rollout,
             self._component_placement,
             rank=self._rank,
-            device=self.device,
-            bucket_size=self.bucket_capacity,
             sync_precision=self._cfg.get("sync_precision"),
-            param_names=self.param_names_need_sync,
             send_hf_weights=self.send_hf_weights,
         )
 

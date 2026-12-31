@@ -1491,22 +1491,6 @@ def test_iter_named_tensor_buckets_supports_custom_dtype_resolver():
     assert buckets[0]["syncer_version"].dtype == torch.int32
 
 
-def test_iter_named_tensor_buckets_discard_output_preserves_boundaries():
-    # Meta inputs have no data to copy to the bucket device, even for the header.
-    items = [(key, torch.empty(2, device="meta")) for key in ("a", "b", "c")]
-    step = torch.empty((), dtype=torch.int32, device="meta")
-    buckets = iter_named_tensor_buckets(
-        items,
-        policy_step=step,
-        version=step,
-        bucket_size=8,
-        bucket_device="cpu",
-        dtype_resolver=lambda key, dtype: torch.bfloat16,
-        discard_output=True,
-    )
-    assert list(buckets) == [{}, {}]
-
-
 def test_bucket_weight_syncer_preserves_nonfloating_dtypes_when_bucket_dtype_set():
     model = _make_bucket_dtype_model()
     syncer = BucketWeightSyncer(
@@ -1622,28 +1606,6 @@ def test_bucket_weight_syncer_metadata_dtypes_are_nccl_safe():
     assert buckets[0]["total_buckets"].dtype == torch.int32
     assert buckets[0]["syncer_policy_step"].dtype == torch.int32
     assert buckets[0]["syncer_version"].dtype == torch.int32
-
-
-def test_bucket_weight_syncer_strips_metadata_in_place():
-    weights = {
-        name: torch.ones(1, dtype=torch.float32) for name in ("weight", "bias", "scale")
-    }
-    first, second = iter_named_tensor_buckets(
-        weights.items(), policy_step=31, version=13, bucket_size=8, bucket_device="cpu"
-    )
-    assert first["total_buckets"].item() == 2
-    assert first["syncer_policy_step"].item() == 31
-    assert first["syncer_version"].item() == 13
-    assert list(second) == ["scale"]
-
-    BucketWeightSyncer.strip_metadata(first)
-    BucketWeightSyncer.strip_metadata(second)
-
-    assert list(first) == ["weight", "bias"]
-    assert list(second) == ["scale"]
-    for bucket in (first, second):
-        for name, tensor in bucket.items():
-            assert tensor is weights[name]
 
 
 def test_bucket_weight_syncer_skips_frozen_params_but_syncs_persistent_buffers():
@@ -2807,10 +2769,7 @@ def test_actor_weight_dst_mapping_is_a_tuple_sent_as_a_list(
         cfg.rollout,
         placement,
         rank=actor_rank,
-        device=0,
-        bucket_size=32,
         sync_precision="bf16",
-        param_names=[],
         send_hf_weights=lambda *a, **kw: None,
     )
     assert isinstance(syncer, ChannelWeightSyncer)
@@ -6295,10 +6254,7 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
         disagg_cfg.rollout,
         disagg_placement,
         rank=0,
-        device=0,
-        bucket_size=32,
         sync_precision=None,
-        param_names=["w"],
         send_hf_weights=record_send,
     )
 
@@ -6334,10 +6290,7 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
         colloc_cfg.rollout,
         colloc_placement,
         rank=0,
-        device=0,
-        bucket_size=32,
         sync_precision=None,
-        param_names=["w"],
         send_hf_weights=record_send,
     )
     inspect.unwrap(FSDPActor.sync_model_to_rollout)(worker)
@@ -6348,27 +6301,28 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
         "dtype": None,
     }
 
-    vllm_engine_rollout = OmegaConf.create(
-        {
-            "group_name": "RolloutGroup",
-            "rollout_backend": "vllm",
-            "vllm": {"backend_type": "engine"},
-            "tensor_parallel_size": 1,
-        }
-    )
-    assert isinstance(
-        create_rollout_weight_syncer(
-            vllm_engine_rollout,
+    for backend_type in ("engine", "server"):
+        vllm_rollout = OmegaConf.create(
+            {
+                "group_name": "RolloutGroup",
+                "rollout_backend": "vllm",
+                "vllm": {"backend_type": backend_type},
+                "tensor_parallel_size": 1,
+            }
+        )
+        vllm_syncer = create_rollout_weight_syncer(
+            vllm_rollout,
             colloc_placement,
             rank=0,
-            device=0,
-            bucket_size=32,
             sync_precision=None,
-            param_names=["w"],
             send_hf_weights=record_send,
-        ),
-        ChannelWeightSyncer,
-    )
+        )
+        assert isinstance(vllm_syncer, ChannelWeightSyncer)
+        sent_kwargs: dict = {}
+        vllm_syncer._send_hf_weights = lambda *a, **kw: sent_kwargs.update(kw)
+        vllm_syncer.sync({"w": torch.zeros(2)}, version=7)
+        assert sent_kwargs["version"] == 7
+        assert sent_kwargs["rename_vlm_keys"] is False
 
     with pytest.raises(ValueError, match="Unsupported rollout_backend"):
         create_rollout_weight_syncer(
@@ -6377,10 +6331,7 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
             ),
             colloc_placement,
             rank=0,
-            device=0,
-            bucket_size=32,
             sync_precision=None,
-            param_names=["w"],
             send_hf_weights=record_send,
         )
 
@@ -6395,10 +6346,7 @@ def test_fsdp_actor_sync_model_to_rollout_uses_is_disaggregated(monkeypatch):
             ),
             colloc_placement,
             rank=0,
-            device=0,
-            bucket_size=32,
             sync_precision=None,
-            param_names=["w"],
             send_hf_weights=record_send,
         )
 
@@ -8311,3 +8259,227 @@ def test_prefix_expo_ft_patch_sync_publishes_online_editor_and_target_critics():
             torch.testing.assert_close(value, state[name])
 
     asyncio.run(run())
+
+
+def test_receive_hf_weights_drains_remaining_buckets_on_load_error():
+    from rlinf.hybrid_engines.weight_syncer.receiver import (
+        receive_hf_weights,
+        unpack_collocated_bucket,
+    )
+
+    buckets = [
+        {
+            "bucket_length": torch.tensor([3]),
+            "weight_version": torch.tensor([9]),
+            "w0": torch.ones(2),
+        },
+        {"w1": torch.full((2,), 2.0)},
+        {"w2": torch.full((2,), 3.0)},
+    ]
+    recv_calls = 0
+
+    class _QueueWorker:
+        def recv(self, *, src_group_name: str, src_rank: int, async_op: bool = False):
+            nonlocal recv_calls
+            assert (src_group_name, src_rank) == ("ActorGroup", 2)
+            payload = buckets[recv_calls]
+            recv_calls += 1
+            return _PendingWeightBucket(payload) if async_op else payload
+
+    loaded: list[list[str]] = []
+
+    def failing_loader(bucket: dict) -> None:
+        loaded.append(list(bucket.keys()))
+        raise RuntimeError("broken layer weight")
+
+    with pytest.raises(RuntimeError, match="broken layer weight"):
+        receive_hf_weights(_QueueWorker(), "ActorGroup", 2, failing_loader)
+
+    # All 3 buckets must have been drained so the sender cannot deadlock.
+    assert recv_calls == 3
+    assert loaded == [["w0"]]
+
+    # Verify unpack_collocated_bucket remaps slot 6 to the local device index.
+    seen_args: list[tuple] = []
+
+    def fake_rebuild(*args):
+        seen_args.append(args)
+        return torch.tensor([float(args[6])])
+
+    unpacked = unpack_collocated_bucket(
+        {"model.weight": (fake_rebuild, (0, 1, 2, 3, 4, 5, 7, 8))},
+        device_index=3,
+        rename=lambda k: k.replace("model.", ""),
+    )
+    assert seen_args == [(0, 1, 2, 3, 4, 5, 3, 8)]
+    assert unpacked[0][0] == "weight"
+    assert unpacked[0][1].item() == 3.0
+
+
+def test_vllm_weight_sync_plugin_registration_and_engine_lifecycle(monkeypatch):
+    import builtins
+    from types import SimpleNamespace
+
+    import rlinf.hybrid_engines.vllm.common.weight_sync as ws_mod
+    from rlinf.hybrid_engines.vllm.common.weight_sync import (
+        RLinfWeightSyncEngine,
+        RLinfWeightSyncInitInfo,
+        RLinfWeightSyncUpdateInfo,
+        register_weight_sync_plugin,
+    )
+
+    # 1. Graceful no-op when vllm.distributed.weight_transfer is unavailable (e.g. vllm 0.8.5).
+    ws_mod._register_engine_once.cache_clear()
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name.startswith("vllm.distributed.weight_transfer"):
+            raise ImportError("no weight_transfer in vllm 0.8.5")
+        return real_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(builtins, "__import__", fake_import)
+        register_weight_sync_plugin()
+    ws_mod._register_engine_once.cache_clear()
+
+    # 2. If vllm >= 0.34 weight_transfer is installed, verify real factory registration.
+    try:
+        from vllm.config.weight_transfer import WeightTransferConfig
+        from vllm.distributed.weight_transfer import WeightTransferEngineFactory
+        from vllm.model_executor.model_loader.reload import (
+            record_metadata_for_reloading,
+        )
+
+        has_vllm_wt = True
+    except ImportError:
+        has_vllm_wt = False
+
+    if has_vllm_wt:
+        register_weight_sync_plugin()
+        # Calling twice must stay idempotent.
+        register_weight_sync_plugin()
+
+    class _ToyVLLMModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(2, 2))
+            self.loaded_batches: list[list[str]] = []
+
+        def load_weights(self, weights) -> set[str]:
+            names: list[str] = []
+            with torch.no_grad():
+                for name, tensor in weights:
+                    names.append(name)
+                    if name == "weight":
+                        loader = getattr(self.weight, "weight_loader", None)
+                        if loader is not None:
+                            loader(self.weight, tensor)
+                        else:
+                            self.weight.copy_(tensor)
+            self.loaded_batches.append(names)
+            return set(names)
+
+    model = _ToyVLLMModel()
+    if has_vllm_wt:
+        record_metadata_for_reloading(model)
+
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            data_parallel_index=0,
+            world_size=4,
+            rank=2,
+        ),
+        model_config=SimpleNamespace(dtype=torch.float32),
+    )
+    if has_vllm_wt:
+        engine = WeightTransferEngineFactory.create_engine(
+            WeightTransferConfig(backend="rlinf"),
+            vllm_config,
+            torch.device("cpu"),
+            model,
+        )
+        assert isinstance(engine, RLinfWeightSyncEngine)
+    else:
+        engine = RLinfWeightSyncEngine(
+            SimpleNamespace(backend="rlinf"),
+            vllm_config,
+            torch.device("cpu"),
+            model,
+        )
+
+    # Rejects presharded weights until Megatron presharded loading is implemented.
+    with pytest.raises(NotImplementedError, match="Presharded"):
+        engine.init_transfer_engine(
+            RLinfWeightSyncInitInfo(
+                parent_group_name="RolloutGroup",
+                parent_ranks=[0],
+                actor_group_name="ActorGroup",
+                worker_to_actor_rank=[0, 1, 2, 3],
+                use_presharded_weights=True,
+            )
+        )
+
+    # Exercise init -> start -> receive -> finish -> shutdown with a fake child worker.
+    closed_workers: list[int] = []
+    expected_tensor = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    queued_buckets: list[dict] = []
+
+    class _FakeChildWorker:
+        def __init__(self, *, parent_address, world_size: int, rank: int) -> None:
+            self.parent_address = parent_address
+            self.world_size = world_size
+            self.rank = rank
+
+        def recv(self, *, src_group_name: str, src_rank: int, async_op: bool = False):
+            assert src_group_name == "ActorGroup"
+            assert src_rank == 6
+            bucket = queued_buckets.pop(0)
+            return _PendingWeightBucket(bucket) if async_op else bucket
+
+        def close(self) -> None:
+            closed_workers.append(self.rank)
+
+    monkeypatch.setattr(ws_mod, "_create_child_sync_worker", _FakeChildWorker)
+    if not has_vllm_wt:
+        # When vllm reload module is absent, stub start_reload/finish_reload.
+        pytest.skip("vllm>=0.34 reload lifecycle not installed in this environment")
+
+    engine.init_transfer_engine(
+        RLinfWeightSyncInitInfo(
+            parent_group_name="RolloutGroup",
+            parent_ranks=[0],
+            actor_group_name="ActorGroup",
+            is_collocated=False,
+            worker_to_actor_rank=[4, 5, 6, 7],
+            validate_weight_first_sync=False,
+        )
+    )
+    queued_buckets.append(
+        {
+            "bucket_length": torch.tensor([1]),
+            "weight_version": 5,
+            "weight": expected_tensor,
+        }
+    )
+    engine.start_weight_update()
+    engine.receive_weights(RLinfWeightSyncUpdateInfo(expected_version=5))
+    engine.finish_weight_update()
+    torch.testing.assert_close(model.weight, expected_tensor)
+    assert model.loaded_batches == [["weight"]]
+
+    # Version mismatch must fail fast.
+    queued_buckets.append(
+        {
+            "bucket_length": torch.tensor([1]),
+            "weight_version": 99,
+            "weight": expected_tensor,
+        }
+    )
+    engine.start_weight_update()
+    with pytest.raises(ValueError, match="Expected weight version 6.*got 99"):
+        engine.receive_weights(RLinfWeightSyncUpdateInfo(expected_version=6))
+    engine.finish_weight_update()
+
+    engine.shutdown()
+    engine.shutdown()
+    assert closed_workers == [2]

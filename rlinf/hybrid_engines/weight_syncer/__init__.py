@@ -21,6 +21,13 @@ from .patch_syncer import (
     WeightPatch,
     WeightPatchTransport,
 )
+from .receiver import (
+    posi_norm,
+    receive_hf_weights,
+    unpack_collocated_bucket,
+    validate_weight_diff,
+    validate_weight_init,
+)
 
 __all__ = [
     "BucketWeightSyncer",
@@ -32,4 +39,9 @@ __all__ = [
     "WeightPatch",
     "WeightPatchTransport",
     "WeightSyncer",
+    "posi_norm",
+    "receive_hf_weights",
+    "unpack_collocated_bucket",
+    "validate_weight_diff",
+    "validate_weight_init",
 ]

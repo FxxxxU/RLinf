@@ -444,6 +444,10 @@ class EmbodiedComponentPlacement(HybridComponentPlacement):
         return self._rollout_tp_size
 
     @property
+    def rollout_pp_size(self) -> int:
+        return 1
+
+    @property
     def rollout_sp_degree(self) -> int:
         return self._rollout_sp_degree
 
@@ -1036,6 +1040,10 @@ class ModelParallelComponentPlacement(ComponentPlacement):
         return self._config.rollout.get("tensor_parallel_size", 1)
 
     @property
+    def rollout_pp_size(self) -> int:
+        return self._config.rollout.get("pipeline_parallel_size", 1)
+
+    @property
     def rollout_attn_tp_size(self) -> int:
         # Attention TP for the weight-reshard path. Equals rollout_tp_size
         # normally, but under sglang DP-attention the engine's
@@ -1224,6 +1232,10 @@ class ModelParallelEvalComponentPlacement(ComponentPlacement):
     @property
     def rollout_tp_size(self) -> int:
         return self._config.rollout.get("tensor_parallel_size", 1)
+
+    @property
+    def rollout_pp_size(self) -> int:
+        return self._config.rollout.get("pipeline_parallel_size", 1)
 
     @property
     def rollout_world_size(self) -> int:
